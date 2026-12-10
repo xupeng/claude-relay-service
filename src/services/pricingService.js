@@ -381,6 +381,35 @@ class PricingService {
       }
     }
 
+    // gpt-image-2.6 / 2.5 / 2 系列日期变体回退到对应图像模型定价
+    if (modelName.startsWith('gpt-image-2.6') && !this.pricingData[modelName]) {
+      const fallbackPricing =
+        this.pricingData['gpt-image-2.6-sunburst'] ||
+        this.pricingData['gpt-image-2.6-flare'] ||
+        this.pricingData['gpt-image-2']
+      if (fallbackPricing) {
+        logger.info(`💰 Using gpt-image-2.6 pricing as fallback for ${modelName}`)
+        return fallbackPricing
+      }
+    }
+    if (modelName.startsWith('gpt-image-2.5') && !this.pricingData[modelName]) {
+      const fallbackPricing =
+        this.pricingData['gpt-image-2.5-sunburst'] ||
+        this.pricingData['gpt-image-2.5-flare'] ||
+        this.pricingData['gpt-image-2']
+      if (fallbackPricing) {
+        logger.info(`💰 Using gpt-image-2.5 pricing as fallback for ${modelName}`)
+        return fallbackPricing
+      }
+    }
+    if (modelName.startsWith('gpt-image-2') && !this.pricingData[modelName]) {
+      const fallbackPricing = this.pricingData['gpt-image-2']
+      if (fallbackPricing) {
+        logger.info(`💰 Using gpt-image-2 pricing as fallback for ${modelName}`)
+        return fallbackPricing
+      }
+    }
+
     // 对于Bedrock区域前缀模型（如 us.anthropic.claude-sonnet-4-20250514-v1:0），
     // 尝试去掉区域前缀进行匹配
     if (modelName.includes('.anthropic.') || modelName.includes('.claude')) {
@@ -607,7 +636,8 @@ class PricingService {
           : baseInputPrice
       : baseInputPrice
 
-    const baseOutputPrice = pricing.output_cost_per_token || 0
+    const baseOutputPrice =
+      pricing.output_cost_per_token || pricing.output_cost_per_image_token || 0
     const hasOutput200kPrice =
       pricing.output_cost_per_token_above_200k_tokens !== null &&
       pricing.output_cost_per_token_above_200k_tokens !== undefined
@@ -672,8 +702,9 @@ class PricingService {
     }
 
     // 计算各项费用
-    const inputCost = inputTokens * actualInputPrice
-    const outputCost = (usage.output_tokens || 0) * actualOutputPrice
+    const { imageUsage } = usage
+    let inputCost = inputTokens * actualInputPrice
+    let outputCost = (usage.output_tokens || 0) * actualOutputPrice
 
     // 处理缓存费用
     let ephemeral5mCost = 0
@@ -701,7 +732,27 @@ class PricingService {
     }
 
     // 缓存读取费用
-    cacheReadCost = cacheReadTokens * actualCacheReadPrice
+    if (imageUsage && typeof imageUsage === 'object') {
+      const imageInputPrice =
+        (pricing.input_cost_per_image_token || baseInputPrice) * fastMultiplier
+      const imageOutputPrice =
+        (pricing.output_cost_per_image_token || baseOutputPrice) * fastMultiplier
+      const imageCacheReadPrice =
+        (pricing.cache_read_input_image_token_cost || pricing.cache_read_input_token_cost || 0) *
+        fastMultiplier
+
+      inputCost =
+        (imageUsage.textInputTokens || 0) * actualInputPrice +
+        (imageUsage.imageInputTokens || 0) * imageInputPrice
+      cacheReadCost =
+        (imageUsage.textCacheReadTokens || 0) * actualCacheReadPrice +
+        (imageUsage.imageCacheReadTokens || 0) * imageCacheReadPrice
+      outputCost =
+        (imageUsage.textOutputTokens || 0) * actualOutputPrice +
+        (imageUsage.imageOutputTokens || 0) * imageOutputPrice
+    } else {
+      cacheReadCost = cacheReadTokens * actualCacheReadPrice
+    }
 
     return {
       inputCost,

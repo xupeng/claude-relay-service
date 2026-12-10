@@ -1679,7 +1679,14 @@ class ApiKeyService {
     requestMeta = null
   ) {
     try {
-      const finalizedRequestMeta = finalizeRequestDetailMeta(requestMeta)
+      const imageUsage =
+        requestMeta && typeof requestMeta === 'object' ? requestMeta.imageUsage || null : null
+      let cleanedRequestMeta = requestMeta
+      if (imageUsage && requestMeta && typeof requestMeta === 'object') {
+        cleanedRequestMeta = { ...requestMeta }
+        delete cleanedRequestMeta.imageUsage
+      }
+      const finalizedRequestMeta = finalizeRequestDetailMeta(cleanedRequestMeta)
       const totalTokens = inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens
 
       // 计算费用
@@ -1689,7 +1696,8 @@ class ApiKeyService {
           input_tokens: inputTokens,
           output_tokens: outputTokens,
           cache_creation_input_tokens: cacheCreateTokens,
-          cache_read_input_tokens: cacheReadTokens
+          cache_read_input_tokens: cacheReadTokens,
+          ...(imageUsage ? { imageUsage } : {})
         },
         model,
         serviceTier

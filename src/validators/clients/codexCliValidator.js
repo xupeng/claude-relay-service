@@ -72,8 +72,15 @@ class CodexCliValidator {
         return false
       }
 
-      // 4. 检查 session_id - 必须存在且长度大于20
-      if (!sessionId || sessionId.length <= 20) {
+      const requestPath = String(req.originalUrl || `${req.baseUrl || ''}${req.path || ''}`).split(
+        '?'
+      )[0]
+      const isCodexImagePath = /^\/openai(?:\/v1)?\/images\/(?:generations|edits)$/i.test(
+        requestPath
+      )
+
+      // 4. 检查 session_id - 必须存在且长度大于20（Codex Images 允许不携带 session_id）
+      if (!isCodexImagePath && (!sessionId || sessionId.length <= 20)) {
         logger.debug(`Codex CLI validation failed - session_id missing or too short: ${sessionId}`)
         return false
       }
