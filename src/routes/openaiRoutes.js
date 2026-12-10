@@ -22,6 +22,7 @@ const {
 const requestBodyRuleService = require('../services/requestBodyRuleService')
 const claudeRelayConfigService = require('../services/claudeRelayConfigService')
 const { normalizeOpenAIReasoningEffort } = require('../utils/openaiReasoning')
+const codexImageService = require('../services/codexImageService')
 
 // Codex CLI 系统提示词（非 Codex CLI 客户端请求时注入，统一端点也使用）
 const CODEX_CLI_INSTRUCTIONS =
@@ -177,7 +178,12 @@ async function applyRateLimitTracking(
 }
 
 // 使用统一调度器选择 OpenAI 账户
-async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel = null) {
+async function getOpenAIAuthToken(
+  apiKeyData,
+  sessionId = null,
+  requestedModel = null,
+  options = null
+) {
   try {
     // 生成会话哈希（如果有会话ID）
     const sessionHash = sessionId
@@ -185,11 +191,14 @@ async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel =
       : null
 
     // 使用统一调度器选择账户
-    const result = await unifiedOpenAIScheduler.selectAccountForApiKey(
-      apiKeyData,
-      sessionHash,
-      requestedModel
-    )
+    const result = options
+      ? await unifiedOpenAIScheduler.selectAccountForApiKey(
+          apiKeyData,
+          sessionHash,
+          requestedModel,
+          options
+        )
+      : await unifiedOpenAIScheduler.selectAccountForApiKey(apiKeyData, sessionHash, requestedModel)
 
     if (!result || !result.accountId) {
       const error = new Error('No available OpenAI account found')
@@ -972,8 +981,906 @@ const handleResponses = async (req, res) => {
 }
 
 // 注册两个路由路径，都使用相同的处理函数
-// OpenAI-compatible images endpoint. Bridges /v1/images/generations to the
-// Codex responses backend via the image_generation tool (gpt-image-*). See #1239.
+function buildCodexImageHeaders(accessToken, account, accountId, accept) {
+  return {
+    authorization: `Bearer ${accessToken}`,
+    'chatgpt-account-id': (account && (account.accountId || account.chatgptUserId)) || accountId,
+    host: 'chatgpt.com',
+    accept,
+    'content-type': 'application/json',
+    originator: 'codex_cli_rs',
+    'user-agent': 'codex_cli_rs/0.144.5',
+    version: '0.144.5'
+  }
+}
+
+function readUpstreamBodyStream(stream, maxBytes, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let totalBytes = 0
+    let settled = false
+
+    const cleanupListeners = () => {
+      stream.off?.('data', onData)
+      stream.off?.('end', onEnd)
+      stream.off?.('close', onClose)
+      stream.off?.('error', onError)
+    }
+
+    const finish = (err, buf = null) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      cleanupListeners()
+      if (err) {
+        reject(err)
+      } else {
+        resolve(buf)
+      }
+    }
+
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      totalBytes += buf.length
+      if (totalBytes > maxBytes) {
+        stream.destroy?.()
+        finish(
+          codexImageService.createImageRequestError('Upstream response exceeded size limit', 502)
+        )
+        return
+      }
+      chunks.push(buf)
+    }
+
+    const onEnd = () => finish(null, Buffer.concat(chunks))
+    const onClose = () => finish(null, Buffer.concat(chunks))
+    const onError = (err) => finish(err)
+
+    const timer = setTimeout(() => {
+      stream.destroy?.()
+      finish(codexImageService.createImageRequestError('Upstream image response timed out', 504))
+    }, timeoutMs)
+
+    stream.on('data', onData)
+    stream.on('end', onEnd)
+    stream.on('close', onClose)
+    stream.on('error', onError)
+  })
+}
+
+async function postCodexImageRequest({ url, payload, headers, proxy }) {
+  const proxyAgent = createProxyAgent(proxy)
+  const axiosConfig = {
+    headers,
+    timeout: config.requestTimeout || 600000,
+    validateStatus: () => true,
+    responseType: 'stream'
+  }
+  if (proxyAgent) {
+    axiosConfig.httpAgent = proxyAgent
+    axiosConfig.httpsAgent = proxyAgent
+    axiosConfig.proxy = false
+  }
+  return await axios.post(url, payload, axiosConfig)
+}
+
+async function applyCodexImageUsageSnapshot(accountId, headers) {
+  const codexUsageSnapshot = extractCodexUsageHeaders(headers)
+  if (!codexUsageSnapshot) {
+    return
+  }
+  try {
+    await openaiAccountService.updateCodexUsageSnapshot(accountId, codexUsageSnapshot)
+  } catch (codexError) {
+    logger.error('⚠️ 更新 Codex 使用统计失败:', codexError)
+  }
+}
+
+async function clearCodexImageRateLimit(accountId) {
+  const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
+  if (isRateLimited) {
+    logger.info(`✅ Removing rate limit for OpenAI account ${accountId} after successful request`)
+    await unifiedOpenAIScheduler.removeAccountRateLimit(accountId, 'openai')
+  }
+}
+
+function attachImageStreamCleanup(req, res, upstreamStream) {
+  const cleanup = () => {
+    try {
+      upstreamStream?.destroy?.()
+    } catch (_) {
+      //
+    }
+  }
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      cleanup()
+    }
+  }
+  res.on('close', onResClose)
+  req.on('aborted', cleanup)
+  return () => {
+    res.off?.('close', onResClose)
+    req.off?.('aborted', cleanup)
+  }
+}
+
+async function recordCodexImageUsage({
+  req,
+  apiKeyData,
+  accountId,
+  parsed,
+  rawUsage,
+  modelToRecord,
+  statusCode,
+  stream
+}) {
+  const details = codexImageService.extractImageUsageDetails(rawUsage)
+  if (!details) {
+    return
+  }
+  try {
+    const imageCosts = await apiKeyService.recordUsage(
+      apiKeyData.id,
+      details.actualInputTokens,
+      details.outputTokens,
+      0,
+      details.cacheReadTokens,
+      modelToRecord,
+      accountId,
+      'openai',
+      null,
+      {
+        ...createRequestDetailMeta(req, {
+          requestBody: parsed.sanitizedSummary,
+          stream,
+          statusCode
+        }),
+        imageUsage: details.imageUsage
+      }
+    )
+    logger.info(
+      `📊 Recorded OpenAI images usage - Input: ${details.totalInputTokens}(actual:${details.actualInputTokens}+cached:${details.cacheReadTokens}), Output: ${details.outputTokens}, Model: ${modelToRecord}`
+    )
+    await applyRateLimitTracking(
+      req,
+      {
+        inputTokens: details.actualInputTokens,
+        outputTokens: details.outputTokens,
+        cacheCreateTokens: 0,
+        cacheReadTokens: details.cacheReadTokens
+      },
+      modelToRecord,
+      'openai-images',
+      'openai',
+      imageCosts
+    )
+  } catch (usageError) {
+    logger.error('Failed to record OpenAI images usage:', usageError)
+  }
+}
+
+function safeParseImageErrorJson(rawBody) {
+  try {
+    return JSON.parse(rawBody)
+  } catch (parseError) {
+    logger.debug('Failed to parse images upstream error response:', parseError.message)
+    return null
+  }
+}
+
+async function handleCodexImageErrorStatus({
+  status,
+  errorData,
+  rawBody = '',
+  accountId,
+  sessionHash,
+  res
+}) {
+  if (status === 429) {
+    logger.warn(`🚫 Rate limit detected for OpenAI account ${accountId} (images)`)
+    const resetsInSeconds =
+      errorData?.error?.resets_in_seconds ?? errorData?.resets_in_seconds ?? null
+    await unifiedOpenAIScheduler.markAccountRateLimited(
+      accountId,
+      'openai',
+      sessionHash,
+      resetsInSeconds
+    )
+    const payload = errorData || {
+      error: {
+        type: 'usage_limit_reached',
+        message: 'The usage limit has been reached',
+        resets_in_seconds: resetsInSeconds
+      }
+    }
+    if (!res.headersSent) {
+      res.status(429).json(payload)
+    }
+    return
+  }
+
+  if (status === 401 || status === 402) {
+    const statusLabel = status === 401 ? '401错误' : '402错误'
+    const extraHint = status === 402 ? '，可能欠费' : ''
+    let reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）`
+    const messageCandidate =
+      errorData?.error && typeof errorData.error.message === 'string'
+        ? errorData.error.message.trim()
+        : null
+    if (messageCandidate) {
+      reason = `${reason}：${messageCandidate}`
+    }
+    logger.warn(`🔐 ${statusLabel} detected for OpenAI account ${accountId} (images)`)
+    try {
+      await unifiedOpenAIScheduler.markAccountUnauthorized(accountId, 'openai', sessionHash, reason)
+    } catch (markError) {
+      logger.error('❌ Failed to mark OpenAI account unauthorized (images):', markError)
+    }
+    const payload = errorData || {
+      error: { message: 'Authentication failed', type: 'unauthorized', code: 'unauthorized' }
+    }
+    if (!res.headersSent) {
+      res.status(status).json(payload)
+    }
+    return
+  }
+
+  logger.error(`❌ Images upstream error ${status}: ${rawBody.slice(0, 500)}`)
+  const payload =
+    errorData && errorData.error
+      ? errorData
+      : {
+          error: {
+            message: getSafeMessage(rawBody || `upstream error ${status}`),
+            type: 'upstream_error'
+          }
+        }
+  if (!res.headersSent) {
+    res.status(status).json(payload)
+  }
+}
+
+function writeImageSSEEvents(res, events) {
+  res.status(200)
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-cache, no-transform')
+  res.setHeader('Connection', 'keep-alive')
+  res.flushHeaders?.()
+  for (const ev of events) {
+    if (!res.destroyed) {
+      if (ev.eventName) {
+        res.write(`event: ${ev.eventName}\n`)
+      }
+      res.write(`data: ${JSON.stringify(ev.payload)}\n\n`)
+    }
+  }
+  if (!res.destroyed) {
+    res.end()
+  }
+}
+
+function collectDirectStreamEventState(eventData, state, parsed) {
+  if (!eventData || typeof eventData !== 'object') {
+    return
+  }
+  if (eventData.type === 'error' || eventData.error) {
+    state.streamError = eventData.error || eventData
+    return
+  }
+
+  codexImageService.captureBridgeImageResult(eventData, state.bestImages)
+
+  if (typeof eventData.b64_json === 'string' && eventData.b64_json.trim() !== '') {
+    const idx = Number.isInteger(eventData.output_index)
+      ? eventData.output_index
+      : Number.isInteger(eventData.partial_image_index)
+        ? eventData.partial_image_index
+        : 0
+    const isCompleted = typeof eventData.type === 'string' && eventData.type.endsWith('.completed')
+    if (isCompleted || !state.bestImages[idx]) {
+      state.bestImages[idx] = eventData.b64_json
+    }
+  } else if (typeof eventData.url === 'string' && eventData.url.trim() !== '') {
+    const idx = Number.isInteger(eventData.output_index) ? eventData.output_index : 0
+    state.urlItems[idx] = eventData.url
+  }
+
+  if (typeof eventData.model === 'string' && eventData.model.trim()) {
+    state.actualModel = eventData.model.trim()
+  }
+  if (eventData.usage && typeof eventData.usage === 'object') {
+    state.usageData = eventData.usage
+  }
+  for (const field of ['output_format', 'size', 'quality', 'background', 'revised_prompt']) {
+    if (eventData[field]) {
+      state.meta[field] = eventData[field]
+    }
+  }
+  if (eventData.created_at) {
+    state.meta.created = eventData.created_at
+  }
+  if (eventData.type === 'response.completed' && eventData.response) {
+    if (Array.isArray(eventData.response.tools) && eventData.response.tools[0]) {
+      state.meta = { ...state.meta, ...eventData.response.tools[0] }
+    }
+    if (
+      typeof eventData.response.model === 'string' &&
+      /^gpt-image-/i.test(eventData.response.model)
+    ) {
+      state.actualModel = eventData.response.model
+    }
+    if (eventData.response.usage) {
+      state.usageData = eventData.response.usage
+    }
+  }
+  if (parsed.isEdits && eventData.type?.startsWith('image_generation.')) {
+    state.sawDirectEvent = true
+  }
+}
+
+async function handleDirectImages2xxStream({
+  req,
+  res,
+  upstream,
+  parsed,
+  apiKeyData,
+  accountId,
+  sessionHash
+}) {
+  const detachCleanup = attachImageStreamCleanup(req, res, upstream.data)
+  const sseParser = new IncrementalSSEParser()
+  let streamRateLimit = false
+  let resetsInSeconds = null
+  let streamUnauthorizedStatus = null
+  let streamUnauthorizedError = null
+  let usageData = null
+  let actualModel = null
+
+  const writeTransformedEvent = (event) => {
+    if (event.type === 'done') {
+      if (!res.destroyed) {
+        res.write('data: [DONE]\n\n')
+      }
+      return
+    }
+    if (event.type !== 'data' || !event.data) {
+      return
+    }
+    const transformed = codexImageService.transformDirectStreamEvent(
+      event.data,
+      parsed,
+      parsed.model
+    )
+    if (transformed.error) {
+      const errObj = transformed.error
+      const mapped = codexImageService.mapStreamErrorStatus(errObj.type, errObj.code)
+      if (mapped === 429) {
+        streamRateLimit = true
+        resetsInSeconds = errObj.resets_in_seconds ?? null
+      } else if (mapped === 401) {
+        streamUnauthorizedStatus = 401
+        streamUnauthorizedError = errObj
+      }
+      if (!res.destroyed) {
+        res.write(`event: error\ndata: ${JSON.stringify(transformed.payload)}\n\n`)
+      }
+      return
+    }
+    if (transformed.usage) {
+      usageData = transformed.usage
+    }
+    if (transformed.actualModel) {
+      ;({ actualModel } = transformed)
+    }
+    if (!res.destroyed) {
+      if (transformed.eventName) {
+        res.write(`event: ${transformed.eventName}\n`)
+      }
+      res.write(`data: ${JSON.stringify(transformed.payload)}\n\n`)
+    }
+  }
+
+  res.status(200)
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-cache, no-transform')
+  res.setHeader('Connection', 'keep-alive')
+  res.flushHeaders?.()
+
+  await new Promise((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      detachCleanup()
+      resolve()
+    }
+
+    upstream.data.on('data', (chunk) => {
+      try {
+        const events = sseParser.feed(chunk.toString())
+        for (const ev of events) {
+          writeTransformedEvent(ev)
+        }
+      } catch (err) {
+        logger.error('Error processing direct images SSE chunk:', err)
+      }
+    })
+
+    upstream.data.on('end', async () => {
+      try {
+        const remaining = sseParser.getRemaining()
+        if (remaining.trim()) {
+          for (const ev of sseParser.feed('\n\n')) {
+            writeTransformedEvent(ev)
+          }
+        }
+      } catch (err) {
+        logger.error('Error flushing direct images SSE buffer:', err)
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        res.end()
+      }
+      if (streamRateLimit) {
+        await unifiedOpenAIScheduler.markAccountRateLimited(
+          accountId,
+          'openai',
+          sessionHash,
+          resetsInSeconds
+        )
+      } else if (streamUnauthorizedStatus) {
+        await handleCodexImageErrorStatus({
+          status: streamUnauthorizedStatus,
+          errorData: { error: streamUnauthorizedError },
+          accountId,
+          sessionHash,
+          res
+        })
+      }
+      if (usageData) {
+        await recordCodexImageUsage({
+          req,
+          apiKeyData,
+          accountId,
+          parsed,
+          rawUsage: usageData,
+          modelToRecord: actualModel || parsed.model,
+          statusCode: 200,
+          stream: true
+        })
+      }
+      done()
+    })
+
+    upstream.data.on('error', (err) => {
+      logger.error('Direct images upstream stream error:', err)
+      if (!res.destroyed && !res.writableEnded) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: { message: getSafeMessage(err), type: 'upstream_error' }
+          })
+        } else {
+          res.write(
+            `event: error\ndata: ${JSON.stringify({
+              error: { message: getSafeMessage(err), type: 'upstream_error' }
+            })}\n\n`
+          )
+          res.end()
+        }
+      }
+      done()
+    })
+  })
+}
+
+async function handleBufferedImageStream2xx({
+  req,
+  res,
+  upstream,
+  parsed,
+  apiKeyData,
+  accountId,
+  sessionHash,
+  contextLabel
+}) {
+  const detachCleanup = attachImageStreamCleanup(req, res, upstream.data)
+  const sseParser = new IncrementalSSEParser()
+  const state = {
+    bestImages: {},
+    urlItems: {},
+    meta: {},
+    usageData: null,
+    actualModel: null,
+    streamError: null,
+    sawDirectEvent: false
+  }
+
+  await new Promise((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      detachCleanup()
+      resolve()
+    }
+
+    upstream.data.on('data', (chunk) => {
+      try {
+        for (const ev of sseParser.feed(chunk.toString())) {
+          if (ev.type === 'data' && ev.data) {
+            collectDirectStreamEventState(ev.data, state, parsed)
+          }
+        }
+      } catch (err) {
+        logger.error(`Error processing ${contextLabel} stream chunk:`, err)
+      }
+    })
+
+    upstream.data.on('end', async () => {
+      try {
+        const remaining = sseParser.getRemaining()
+        if (remaining.trim()) {
+          for (const ev of sseParser.feed('\n\n')) {
+            if (ev.type === 'data' && ev.data) {
+              collectDirectStreamEventState(ev.data, state, parsed)
+            }
+          }
+        }
+
+        const keys = Object.keys(state.bestImages).sort((a, b) => Number(a) - Number(b))
+        const urlKeys = Object.keys(state.urlItems).sort((a, b) => Number(a) - Number(b))
+
+        if (keys.length === 0 && urlKeys.length === 0) {
+          if (state.streamError) {
+            const errObj =
+              typeof state.streamError === 'object'
+                ? state.streamError
+                : { message: String(state.streamError) }
+            const mappedStatus = codexImageService.mapStreamErrorStatus(errObj.type, errObj.code)
+            await handleCodexImageErrorStatus({
+              status: mappedStatus,
+              errorData: { error: errObj },
+              rawBody: JSON.stringify({ error: errObj }),
+              accountId,
+              sessionHash,
+              res
+            })
+            done()
+            return
+          }
+          if (!res.headersSent) {
+            res.status(502).json({
+              error: { message: 'no image produced by upstream', type: 'upstream_error' }
+            })
+          }
+          done()
+          return
+        }
+
+        const data =
+          keys.length > 0
+            ? keys.map((k) => ({ b64_json: state.bestImages[k] }))
+            : urlKeys.map((k) => ({ url: state.urlItems[k] }))
+
+        const modelToRecord =
+          state.actualModel && /^gpt-image-/i.test(state.actualModel)
+            ? state.actualModel
+            : state.meta.model && /^gpt-image-/i.test(state.meta.model)
+              ? state.meta.model
+              : parsed.model
+
+        const rawJson = {
+          created: state.meta.created || Math.floor(Date.now() / 1000),
+          model: modelToRecord,
+          data,
+          ...(state.meta.size ? { size: state.meta.size } : {}),
+          ...(state.meta.quality ? { quality: state.meta.quality } : {}),
+          ...(state.meta.background ? { background: state.meta.background } : {}),
+          ...(state.meta.output_format ? { output_format: state.meta.output_format } : {}),
+          ...(state.usageData ? { usage: state.usageData } : {})
+        }
+
+        const formatted = codexImageService.formatDirectImagesJsonResponse(
+          parsed,
+          rawJson,
+          modelToRecord
+        )
+
+        if (!res.headersSent) {
+          if (formatted.status === 200 && parsed.stream) {
+            const events = codexImageService.buildStreamEventsFromJson(formatted.payload, parsed)
+            writeImageSSEEvents(res, events)
+          } else {
+            res.status(formatted.status).json(formatted.payload)
+          }
+        }
+
+        if (formatted.status === 200 && formatted.usage) {
+          await recordCodexImageUsage({
+            req,
+            apiKeyData,
+            accountId,
+            parsed,
+            rawUsage: formatted.usage,
+            modelToRecord: formatted.actualModel || modelToRecord,
+            statusCode: 200,
+            stream: parsed.stream
+          })
+        }
+      } catch (endErr) {
+        logger.error(`Failed to finalize ${contextLabel} response:`, endErr)
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: { message: getSafeMessage(endErr), type: 'api_error' }
+          })
+        }
+      }
+      done()
+    })
+
+    upstream.data.on('error', (err) => {
+      logger.error(`Images upstream stream error (${contextLabel}):`, err)
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: { message: getSafeMessage(err), type: 'upstream_error' }
+        })
+      }
+      done()
+    })
+  })
+}
+
+async function handleDirectImages2xxJson({
+  req,
+  res,
+  upstream,
+  parsed,
+  apiKeyData,
+  accountId,
+  sessionHash
+}) {
+  const detachCleanup = attachImageStreamCleanup(req, res, upstream.data)
+  try {
+    const rawBuffer = await readUpstreamBodyStream(
+      upstream.data,
+      codexImageService.MAX_RESPONSE_BODY_BYTES,
+      config.requestTimeout || 600000
+    )
+    const rawText = rawBuffer.toString('utf8')
+    const parsedJson = safeParseImageErrorJson(rawText)
+    if (!parsedJson) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: { message: 'Invalid JSON response from Codex Images API', type: 'upstream_error' }
+        })
+      }
+      return
+    }
+
+    const formatted = codexImageService.formatDirectImagesJsonResponse(
+      parsed,
+      parsedJson,
+      parsed.model
+    )
+    if (formatted.status !== 200) {
+      if (formatted.status === 429 || formatted.status === 401 || formatted.status === 402) {
+        await handleCodexImageErrorStatus({
+          status: formatted.status,
+          errorData: formatted.payload,
+          rawBody: rawText,
+          accountId,
+          sessionHash,
+          res
+        })
+        return
+      }
+      if (!res.headersSent) {
+        res.status(formatted.status).json(formatted.payload)
+      }
+      return
+    }
+
+    if (!res.headersSent) {
+      if (parsed.stream) {
+        const events = codexImageService.buildStreamEventsFromJson(formatted.payload, parsed)
+        writeImageSSEEvents(res, events)
+      } else {
+        res.status(200).json(formatted.payload)
+      }
+    }
+
+    if (formatted.usage) {
+      await recordCodexImageUsage({
+        req,
+        apiKeyData,
+        accountId,
+        parsed,
+        rawUsage: formatted.usage,
+        modelToRecord: formatted.actualModel || parsed.model,
+        statusCode: 200,
+        stream: parsed.stream
+      })
+    }
+  } finally {
+    detachCleanup()
+  }
+}
+
+async function executeLegacyBridgeImages({
+  req,
+  res,
+  parsed,
+  authResult,
+  apiKeyData,
+  sessionHash
+}) {
+  const { accessToken, proxy, account, accountId } = authResult
+  const { url, payload } = codexImageService.buildCodexResponsesBridgePayload(parsed, parsed.model)
+  const headers = buildCodexImageHeaders(accessToken, account, accountId, 'text/event-stream')
+  const upstream = await postCodexImageRequest({ url, payload, headers, proxy })
+
+  await applyCodexImageUsageSnapshot(accountId, upstream.headers)
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    const errBuf = await readUpstreamBodyStream(upstream.data, 1024 * 1024, 5000).catch(() =>
+      Buffer.alloc(0)
+    )
+    const rawBody = errBuf.toString('utf8')
+    const errorData = safeParseImageErrorJson(rawBody)
+    await handleCodexImageErrorStatus({
+      status: upstream.status,
+      errorData,
+      rawBody,
+      accountId,
+      sessionHash,
+      res
+    })
+    return
+  }
+
+  await clearCodexImageRateLimit(accountId)
+  await handleBufferedImageStream2xx({
+    req,
+    res,
+    upstream,
+    parsed,
+    apiKeyData,
+    accountId,
+    sessionHash,
+    contextLabel: 'images-bridge'
+  })
+}
+
+async function executeDirectCodexImages({ req, res, parsed, authResult, apiKeyData, sessionHash }) {
+  const { accessToken, proxy, account, accountId } = authResult
+  const mustDirect = codexImageService.requiresCodexDirectImages(parsed.model, parsed)
+  const acceptHeader = parsed.stream ? 'text/event-stream' : 'application/json'
+  const headers = buildCodexImageHeaders(accessToken, account, accountId, acceptHeader)
+
+  const primary = codexImageService.buildCodexDirectPayload(parsed, parsed.model)
+  let upstream = await postCodexImageRequest({
+    url: primary.url,
+    payload: primary.payload,
+    headers,
+    proxy
+  })
+  await applyCodexImageUsageSnapshot(accountId, upstream.headers)
+
+  let errRawBody = ''
+  let errData = null
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    const errBuf = await readUpstreamBodyStream(upstream.data, 1024 * 1024, 5000).catch(() =>
+      Buffer.alloc(0)
+    )
+    errRawBody = errBuf.toString('utf8')
+    errData = safeParseImageErrorJson(errRawBody)
+
+    if (
+      parsed.isEdits &&
+      codexImageService.isEndpointUnavailableError(upstream.status, errData, errRawBody)
+    ) {
+      upstream.data?.destroy?.()
+      logger.info(
+        `🔀 Codex /images/edits unavailable (${upstream.status}), falling forward to /images/generations for ${parsed.model}`
+      )
+      const fallbackGen = codexImageService.buildCodexDirectPayload(parsed, parsed.model, {
+        forceGenerations: true
+      })
+      upstream = await postCodexImageRequest({
+        url: fallbackGen.url,
+        payload: fallbackGen.payload,
+        headers,
+        proxy
+      })
+      await applyCodexImageUsageSnapshot(accountId, upstream.headers)
+
+      if (upstream.status < 200 || upstream.status >= 300) {
+        const retryBuf = await readUpstreamBodyStream(upstream.data, 1024 * 1024, 5000).catch(() =>
+          Buffer.alloc(0)
+        )
+        errRawBody = retryBuf.toString('utf8')
+        errData = safeParseImageErrorJson(errRawBody)
+      }
+    }
+  }
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    if (
+      !mustDirect &&
+      codexImageService.isEndpointUnavailableError(upstream.status, errData, errRawBody)
+    ) {
+      upstream.data?.destroy?.()
+      logger.info(
+        `🔀 Codex direct Images endpoint unavailable (${upstream.status}) for non-2.6 model ${parsed.model}, falling back to /responses bridge`
+      )
+      await executeLegacyBridgeImages({ req, res, parsed, authResult, apiKeyData, sessionHash })
+      return
+    }
+
+    await handleCodexImageErrorStatus({
+      status: upstream.status,
+      errorData: errData,
+      rawBody: errRawBody,
+      accountId,
+      sessionHash,
+      res
+    })
+    return
+  }
+
+  await clearCodexImageRateLimit(accountId)
+
+  const contentType = String(upstream.headers?.['content-type'] || '').toLowerCase()
+  const isEventStream = contentType.includes('text/event-stream')
+
+  if (parsed.stream && isEventStream) {
+    await handleDirectImages2xxStream({
+      req,
+      res,
+      upstream,
+      parsed,
+      apiKeyData,
+      accountId,
+      sessionHash
+    })
+    return
+  }
+
+  if (isEventStream) {
+    await handleBufferedImageStream2xx({
+      req,
+      res,
+      upstream,
+      parsed,
+      apiKeyData,
+      accountId,
+      sessionHash,
+      contextLabel: 'images-direct-sse'
+    })
+    return
+  }
+
+  await handleDirectImages2xxJson({
+    req,
+    res,
+    upstream,
+    parsed,
+    apiKeyData,
+    accountId,
+    sessionHash
+  })
+}
+
+// OpenAI-compatible images endpoint (/images/generations and /images/edits).
+// Routes gpt-image-2.6* and modern direct models natively via /backend-api/codex/images/*,
+// with legacy non-2.6 fallback to /backend-api/codex/responses only when allowed.
 async function handleImages(req, res) {
   const apiKeyData = req.apiKey || {}
   let accountId = null
@@ -992,331 +1899,60 @@ async function handleImages(req, res) {
       })
     }
 
-    const body = req.body || {}
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
-    if (!prompt) {
-      return res
-        .status(400)
-        .json({ error: { message: 'prompt is required', type: 'invalid_request_error' } })
-    }
-    const imageModel = (body.model || 'gpt-image-2').toString().trim()
-    if (!/^gpt-image-/i.test(imageModel)) {
-      return res.status(400).json({
+    let parsed
+    try {
+      parsed = await codexImageService.parseImageRequest(req)
+    } catch (parseErr) {
+      const errStatus = parseErr.statusCode || 400
+      return res.status(errStatus).json({
         error: {
-          message: `images endpoint requires a gpt-image-* model, got "${imageModel}"`,
+          message: parseErr.message || 'Invalid image request',
           type: 'invalid_request_error'
         }
       })
     }
-    // OpenAI Images API 约定：n 为 1-10 的整数
-    if (body.n !== undefined && (!Number.isInteger(body.n) || body.n < 1 || body.n > 10)) {
-      return res.status(400).json({
-        error: { message: 'n must be an integer between 1 and 10', type: 'invalid_request_error' }
+
+    if (
+      apiKeyData.enableModelRestriction &&
+      Array.isArray(apiKeyData.restrictedModels) &&
+      apiKeyData.restrictedModels.includes(parsed.model)
+    ) {
+      return res.status(403).json({
+        error: {
+          message: `Model ${parsed.model} is not allowed for this API key`,
+          type: 'permission_denied',
+          code: 'model_restricted'
+        }
       })
     }
-    const n = body.n || 1
-    const sessionId = req.headers['session_id'] || req.body?.session_id || null
+
+    const { sessionId } = parsed
     sessionHash = sessionId ? crypto.createHash('sha256').update(sessionId).digest('hex') : null
 
-    const authResult = await getOpenAIAuthToken(apiKeyData, sessionId, 'gpt-5.4-mini')
-    const { accessToken, accountType, proxy, account } = authResult
+    const authResult = await getOpenAIAuthToken(apiKeyData, sessionId, parsed.model, {
+      allowedAccountTypes: ['openai']
+    })
+    const { accessToken, accountType } = authResult
     ;({ accountId } = authResult)
     if (accountType === 'openai-responses' || !accessToken) {
       return res.status(400).json({
         error: {
-          message: 'images bridge requires an OpenAI OAuth (Codex) account',
+          message: 'images endpoint requires an OpenAI OAuth (Codex) account',
           type: 'invalid_request_error'
         }
       })
     }
 
-    const tool = { type: 'image_generation', action: 'generate', model: imageModel }
-    if (body.size) {
-      tool.size = String(body.size)
-    }
-    if (body.quality) {
-      tool.quality = String(body.quality)
-    }
-    if (body.background) {
-      tool.background = String(body.background)
-    }
-    if (body.output_format) {
-      tool.output_format = String(body.output_format)
-    }
-    if (body.moderation) {
-      tool.moderation = String(body.moderation)
-    }
-    if (Number.isInteger(body.output_compression)) {
-      tool.output_compression = body.output_compression
-    }
-    if (n !== 1) {
-      tool.n = n
+    const useDirect =
+      codexImageService.usesCodexDirectImages(parsed.model) ||
+      codexImageService.requiresCodexDirectImages(parsed.model, parsed)
+
+    if (useDirect) {
+      await executeDirectCodexImages({ req, res, parsed, authResult, apiKeyData, sessionHash })
+      return
     }
 
-    const payload = {
-      instructions: '',
-      stream: true,
-      reasoning: { effort: 'medium', summary: 'auto' },
-      parallel_tool_calls: true,
-      include: ['reasoning.encrypted_content'],
-      model: 'gpt-5.4-mini',
-      store: false,
-      tool_choice: { type: 'image_generation' },
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] }],
-      tools: [tool]
-    }
-
-    const headers = {
-      authorization: `Bearer ${accessToken}`,
-      'chatgpt-account-id': (account && (account.accountId || account.chatgptUserId)) || accountId,
-      host: 'chatgpt.com',
-      accept: 'text/event-stream',
-      'content-type': 'application/json',
-      originator: 'codex_cli_rs',
-      'user-agent': 'codex_cli_rs/0.144.5',
-      version: '0.144.5'
-    }
-    const proxyAgent = createProxyAgent(proxy)
-    const axiosConfig = {
-      headers,
-      timeout: config.requestTimeout || 600000,
-      validateStatus: () => true,
-      responseType: 'stream'
-    }
-    if (proxyAgent) {
-      axiosConfig.httpAgent = proxyAgent
-      axiosConfig.httpsAgent = proxyAgent
-      axiosConfig.proxy = false
-    }
-
-    const upstream = await axios.post(
-      'https://chatgpt.com/backend-api/codex/responses',
-      payload,
-      axiosConfig
-    )
-    if (upstream.status < 200 || upstream.status >= 300) {
-      // 先收集完整的错误响应体（上游以流返回）
-      const chunks = []
-      await new Promise((resolve) => {
-        upstream.data.on('data', (chunk) => chunks.push(chunk))
-        upstream.data.on('end', resolve)
-        upstream.data.on('error', resolve)
-        // 设置超时防止无限等待
-        setTimeout(resolve, 5000)
-      })
-      const rawBody = Buffer.concat(chunks).toString()
-      let errorData = null
-      try {
-        errorData = JSON.parse(rawBody)
-      } catch (parseError) {
-        logger.debug('Failed to parse images upstream error response:', parseError.message)
-      }
-
-      if (upstream.status === 429) {
-        logger.warn(`🚫 Rate limit detected for OpenAI account ${accountId} (images bridge)`)
-        const resetsInSeconds =
-          (errorData && errorData.error && errorData.error.resets_in_seconds) || null
-
-        // 标记账户为限流状态
-        await unifiedOpenAIScheduler.markAccountRateLimited(
-          accountId,
-          'openai',
-          sessionHash,
-          resetsInSeconds
-        )
-
-        const errorResponse = errorData || {
-          error: {
-            type: 'usage_limit_reached',
-            message: 'The usage limit has been reached',
-            resets_in_seconds: resetsInSeconds
-          }
-        }
-        return res.status(429).json(errorResponse)
-      }
-
-      if (upstream.status === 401 || upstream.status === 402) {
-        const statusLabel = upstream.status === 401 ? '401错误' : '402错误'
-        const extraHint = upstream.status === 402 ? '，可能欠费' : ''
-        let reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）`
-        const messageCandidate =
-          errorData && errorData.error && typeof errorData.error.message === 'string'
-            ? errorData.error.message.trim()
-            : null
-        if (messageCandidate) {
-          reason = `${reason}：${messageCandidate}`
-        }
-        logger.warn(`🔐 ${statusLabel} detected for OpenAI account ${accountId} (images bridge)`)
-
-        try {
-          await unifiedOpenAIScheduler.markAccountUnauthorized(
-            accountId,
-            'openai',
-            sessionHash,
-            reason
-          )
-        } catch (markError) {
-          logger.error('❌ Failed to mark OpenAI account unauthorized (images bridge):', markError)
-        }
-
-        return res.status(upstream.status).json(
-          errorData || {
-            error: { message: 'Authentication failed', type: 'unauthorized', code: 'unauthorized' }
-          }
-        )
-      }
-
-      logger.error(`❌ Images upstream error ${upstream.status}: ${rawBody.slice(0, 500)}`)
-      return res.status(upstream.status).json(
-        errorData && errorData.error
-          ? errorData
-          : {
-              error: {
-                message: getSafeMessage(rawBody || `upstream error ${upstream.status}`),
-                type: 'upstream_error'
-              }
-            }
-      )
-    }
-
-    // 请求成功，检查并移除限流状态
-    const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
-    if (isRateLimited) {
-      logger.info(`✅ Removing rate limit for OpenAI account ${accountId} after successful request`)
-      await unifiedOpenAIScheduler.removeAccountRateLimit(accountId, 'openai')
-    }
-
-    const best = {}
-    let buf = ''
-    let meta = {}
-    let usageData = null
-    let actualModel = null
-    upstream.data.on('data', (chunk) => {
-      buf += chunk.toString()
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx)
-        buf = buf.slice(idx + 1)
-        if (!line.startsWith('data:')) {
-          continue
-        }
-        const p = line.slice(5).trim()
-        if (!p || p === '[DONE]') {
-          continue
-        }
-        let j
-        try {
-          j = JSON.parse(p)
-        } catch (e) {
-          continue
-        }
-        if (j && typeof j.partial_image_b64 === 'string') {
-          const i = Number.isInteger(j.partial_image_index) ? j.partial_image_index : 0
-          if (!best[i] || j.partial_image_b64.length >= best[i].length) {
-            best[i] = j.partial_image_b64
-          }
-        }
-        if (j && j.type === 'response.completed' && j.response) {
-          if (Array.isArray(j.response.tools) && j.response.tools[0]) {
-            meta = j.response.tools[0]
-          }
-          if (j.response.model) {
-            actualModel = j.response.model
-          }
-          if (j.response.usage) {
-            usageData = j.response.usage
-          }
-        }
-      }
-    })
-    upstream.data.on('end', async () => {
-      const keys = Object.keys(best).sort((a, b) => Number(a) - Number(b))
-      if (!keys.length) {
-        if (!res.headersSent) {
-          res
-            .status(502)
-            .json({ error: { message: 'no image produced by upstream', type: 'upstream_error' } })
-        }
-      } else if (!res.headersSent) {
-        const data = keys.map((k) => ({ b64_json: best[k] }))
-        res.status(200).json({
-          created: Math.floor(Date.now() / 1000),
-          data,
-          size: meta.size,
-          quality: meta.quality,
-          background: meta.background,
-          output_format: meta.output_format
-        })
-      }
-
-      // 记录使用统计
-      if (usageData) {
-        try {
-          const totalInputTokens = usageData.input_tokens || 0
-          const outputTokens = usageData.output_tokens || 0
-          const cacheReadTokens = extractOpenAICacheReadTokens(usageData)
-          // 计算实际输入token（总输入减去缓存部分）
-          const actualInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
-          const modelToRecord = actualModel || imageModel
-
-          const imageCosts = await apiKeyService.recordUsage(
-            apiKeyData.id,
-            actualInputTokens,
-            outputTokens,
-            0, // OpenAI没有cache_creation_tokens
-            cacheReadTokens,
-            modelToRecord,
-            accountId,
-            'openai',
-            null,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
-              stream: false,
-              statusCode: res.statusCode
-            })
-          )
-
-          logger.info(
-            `📊 Recorded OpenAI images usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Model: ${modelToRecord}`
-          )
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
-              outputTokens,
-              cacheCreateTokens: 0,
-              cacheReadTokens
-            },
-            modelToRecord,
-            'openai-images',
-            'openai',
-            imageCosts
-          )
-        } catch (usageError) {
-          logger.error('Failed to record OpenAI images usage:', usageError)
-        }
-      }
-    })
-    upstream.data.on('error', (e) => {
-      logger.error('Images upstream stream error:', e)
-      if (!res.headersSent) {
-        res.status(502).json({
-          error: { message: getSafeMessage(e), type: 'upstream_error' }
-        })
-      }
-    })
-
-    // 客户端断开时清理上游流
-    const cleanup = () => {
-      try {
-        upstream.data?.destroy?.()
-      } catch (_) {
-        //
-      }
-    }
-    req.on('close', cleanup)
-    req.on('aborted', cleanup)
+    await executeLegacyBridgeImages({ req, res, parsed, authResult, apiKeyData, sessionHash })
   } catch (error) {
     logger.error('handleImages error:', error)
     const status = error.statusCode || error.response?.status || 500
@@ -1332,7 +1968,7 @@ async function handleImages(req, res) {
           `OpenAI账号认证失败（${statusLabel}${extraHint}）`
         )
       } catch (markError) {
-        logger.error('❌ Failed to mark OpenAI account unauthorized (images bridge):', markError)
+        logger.error('❌ Failed to mark OpenAI account unauthorized (images):', markError)
       }
     }
 
@@ -1346,6 +1982,8 @@ async function handleImages(req, res) {
 
 router.post('/images/generations', authenticateApiKey, handleImages)
 router.post('/v1/images/generations', authenticateApiKey, handleImages)
+router.post('/images/edits', authenticateApiKey, handleImages)
+router.post('/v1/images/edits', authenticateApiKey, handleImages)
 
 router.post('/responses', authenticateApiKey, handleResponses)
 router.post('/v1/responses', authenticateApiKey, handleResponses)
@@ -1418,4 +2056,5 @@ router.get('/key-info', authenticateApiKey, async (req, res) => {
 
 module.exports = router
 module.exports.handleResponses = handleResponses
+module.exports.handleImages = handleImages
 module.exports.CODEX_CLI_INSTRUCTIONS = CODEX_CLI_INSTRUCTIONS

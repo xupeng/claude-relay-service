@@ -119,7 +119,20 @@ class UnifiedOpenAIScheduler {
   }
 
   // 🎯 统一调度OpenAI账号
-  async selectAccountForApiKey(apiKeyData, sessionHash = null, requestedModel = null) {
+  _isAccountTypeAllowed(accountType, options = {}) {
+    const allowedTypes = options?.allowedAccountTypes
+    if (!Array.isArray(allowedTypes) || allowedTypes.length === 0) {
+      return true
+    }
+    return allowedTypes.includes(accountType)
+  }
+
+  async selectAccountForApiKey(
+    apiKeyData,
+    sessionHash = null,
+    requestedModel = null,
+    options = {}
+  ) {
     try {
       // 如果API Key绑定了专属账户或分组，优先使用
       if (apiKeyData.openaiAccountId) {
@@ -129,7 +142,7 @@ class UnifiedOpenAIScheduler {
           logger.info(
             `🎯 API key ${apiKeyData.name} is bound to group ${groupId}, selecting from group`
           )
-          return await this.selectAccountFromGroup(groupId, sessionHash, requestedModel, apiKeyData)
+          return await this.selectAccountFromGroup(groupId, sessionHash, requestedModel, options)
         }
 
         // 普通专属账户 - 根据前缀判断是 OpenAI 还是 OpenAI-Responses 类型
@@ -275,7 +288,7 @@ class UnifiedOpenAIScheduler {
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount) {
+        if (mappedAccount && this._isAccountTypeAllowed(mappedAccount.accountType, options)) {
           // 验证映射的账户是否仍然可用
           const isAvailable = await this._isAccountAvailable(
             mappedAccount.accountId,
@@ -300,7 +313,11 @@ class UnifiedOpenAIScheduler {
       }
 
       // 获取所有可用账户
-      const availableAccounts = await this._getAllAvailableAccounts(apiKeyData, requestedModel)
+      const availableAccounts = await this._getAllAvailableAccounts(
+        apiKeyData,
+        requestedModel,
+        options
+      )
 
       if (availableAccounts.length === 0) {
         // 提供更详细的错误信息
@@ -353,14 +370,16 @@ class UnifiedOpenAIScheduler {
   }
 
   // 📋 获取所有可用账户（仅共享池）
-  async _getAllAvailableAccounts(apiKeyData, requestedModel = null) {
+  async _getAllAvailableAccounts(apiKeyData, requestedModel = null, options = {}) {
     const availableAccounts = []
 
     // 注意：专属账户的处理已经在 selectAccountForApiKey 中完成
     // 这里只处理共享池账户
 
     // 获取所有OpenAI账户（共享池）
-    const openaiAccounts = await openaiAccountService.getAllAccounts()
+    const openaiAccounts = this._isAccountTypeAllowed('openai', options)
+      ? await openaiAccountService.getAllAccounts()
+      : []
     for (let account of openaiAccounts) {
       if (
         account.isActive &&
@@ -434,7 +453,9 @@ class UnifiedOpenAIScheduler {
     }
 
     // 获取所有 OpenAI-Responses 账户（共享池）
-    const openaiResponsesAccounts = await openaiResponsesAccountService.getAllAccounts()
+    const openaiResponsesAccounts = this._isAccountTypeAllowed('openai-responses', options)
+      ? await openaiResponsesAccountService.getAllAccounts()
+      : []
     for (const account of openaiResponsesAccounts) {
       if (
         (account.isActive === true || account.isActive === 'true') &&
@@ -815,7 +836,7 @@ class UnifiedOpenAIScheduler {
   }
 
   // 👥 从分组中选择账户
-  async selectAccountFromGroup(groupId, sessionHash = null, requestedModel = null) {
+  async selectAccountFromGroup(groupId, sessionHash = null, requestedModel = null, options = {}) {
     try {
       // 获取分组信息
       const group = await accountGroupService.getGroup(groupId)
@@ -836,7 +857,7 @@ class UnifiedOpenAIScheduler {
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount) {
+        if (mappedAccount && this._isAccountTypeAllowed(mappedAccount.accountType, options)) {
           // 验证映射的账户是否仍然可用并且在分组中
           const isInGroup = await this._isAccountInGroup(mappedAccount.accountId, groupId)
           if (isInGroup) {
@@ -872,11 +893,13 @@ class UnifiedOpenAIScheduler {
       const availableAccounts = []
       for (const memberId of memberIds) {
         // 首先尝试从 OpenAI 账户服务获取
-        let account = await openaiAccountService.getAccount(memberId)
+        let account = this._isAccountTypeAllowed('openai', options)
+          ? await openaiAccountService.getAccount(memberId)
+          : null
         let accountType = 'openai'
 
         // 如果 OpenAI 账户不存在，尝试从 OpenAI-Responses 账户服务获取
-        if (!account) {
+        if (!account && this._isAccountTypeAllowed('openai-responses', options)) {
           account = await openaiResponsesAccountService.getAccount(memberId)
           accountType = 'openai-responses'
         }
