@@ -219,6 +219,7 @@ class CostCalculator {
       const outputPrice =
         ((usePriority && pricingData.output_cost_per_token_priority) ||
           pricingData.output_cost_per_token ||
+          pricingData.output_cost_per_image_token ||
           0) * 1000000
       const cacheReadPrice =
         ((usePriority && pricingData.cache_read_input_token_cost_priority) ||
@@ -246,10 +247,33 @@ class CostCalculator {
       pricing = MODEL_PRICING[safeModel] || MODEL_PRICING['unknown']
     }
 
-    const inputCost = (inputTokens / 1000000) * pricing.input
-    const outputCost = (outputTokens / 1000000) * pricing.output
+    const { imageUsage } = usage
+    let inputCost = (inputTokens / 1000000) * pricing.input
+    let outputCost = (outputTokens / 1000000) * pricing.output
     const cacheWriteCost = (cacheCreateTokens / 1000000) * pricing.cacheWrite
-    const cacheReadCost = (cacheReadTokens / 1000000) * pricing.cacheRead
+    let cacheReadCost = (cacheReadTokens / 1000000) * pricing.cacheRead
+
+    if (pricingData && imageUsage && typeof imageUsage === 'object') {
+      const imageInputPrice = pricingData.input_cost_per_image_token
+        ? pricingData.input_cost_per_image_token * 1000000
+        : pricing.input
+      const imageCacheReadPrice = pricingData.cache_read_input_image_token_cost
+        ? pricingData.cache_read_input_image_token_cost * 1000000
+        : pricing.cacheRead
+      const imageOutputPrice = pricingData.output_cost_per_image_token
+        ? pricingData.output_cost_per_image_token * 1000000
+        : pricing.output
+
+      inputCost =
+        ((imageUsage.textInputTokens || 0) / 1000000) * pricing.input +
+        ((imageUsage.imageInputTokens || 0) / 1000000) * imageInputPrice
+      cacheReadCost =
+        ((imageUsage.textCacheReadTokens || 0) / 1000000) * pricing.cacheRead +
+        ((imageUsage.imageCacheReadTokens || 0) / 1000000) * imageCacheReadPrice
+      outputCost =
+        ((imageUsage.textOutputTokens || 0) / 1000000) * pricing.output +
+        ((imageUsage.imageOutputTokens || 0) / 1000000) * imageOutputPrice
+    }
 
     const totalCost = inputCost + outputCost + cacheWriteCost + cacheReadCost
 
