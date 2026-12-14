@@ -8,7 +8,11 @@ const unifiedClaudeScheduler = require('../services/scheduler/unifiedClaudeSched
 const apiKeyService = require('../services/apiKeyService')
 const { authenticateApiKey } = require('../middleware/auth')
 const logger = require('../utils/logger')
-const { getEffectiveModel, parseVendorPrefixedModel } = require('../utils/modelHelper')
+const {
+  filterRestrictedModels,
+  getEffectiveModel,
+  parseVendorPrefixedModel
+} = require('../utils/modelHelper')
 const sessionHelper = require('../utils/sessionHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const claudeRelayConfigService = require('../services/claudeRelayConfigService')
@@ -1526,13 +1530,7 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
         account.refreshToken
       )
 
-      // 可选：根据 API Key 的模型限制过滤（黑名单语义）
-      let filteredModels = models
-      if (req.apiKey.enableModelRestriction && req.apiKey.restrictedModels?.length > 0) {
-        filteredModels = models.filter((model) => !req.apiKey.restrictedModels.includes(model.id))
-      }
-
-      return res.json({ object: 'list', data: filteredModels })
+      return res.json({ object: 'list', data: filterRestrictedModels(models, req.apiKey) })
     }
 
     const modelService = require('../services/modelService')
@@ -1540,17 +1538,7 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
     // 从 modelService 获取所有支持的模型
     const models = modelService.getAllModels()
 
-    // 可选：根据 API Key 的模型限制过滤
-    let filteredModels = models
-    if (req.apiKey.enableModelRestriction && req.apiKey.restrictedModels?.length > 0) {
-      // 将 restrictedModels 视为黑名单：过滤掉受限模型
-      filteredModels = models.filter((model) => !req.apiKey.restrictedModels.includes(model.id))
-    }
-
-    res.json({
-      object: 'list',
-      data: filteredModels
-    })
+    res.json({ object: 'list', data: filterRestrictedModels(models, req.apiKey) })
   } catch (error) {
     logger.error('❌ Models list error:', error)
     res.status(500).json({
