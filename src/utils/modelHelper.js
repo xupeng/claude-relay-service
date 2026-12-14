@@ -258,7 +258,15 @@ function getRateLimitModelFamily(modelName) {
   return RATE_LIMITED_MODEL_FAMILIES.find((family) => baseModel.includes(family)) || null
 }
 
+function filterRestrictedModels(models, { enableModelRestriction, restrictedModels }) {
+  if (enableModelRestriction && restrictedModels?.length > 0) {
+    return models.filter((model) => !restrictedModels.includes(model.id))
+  }
+  return models
+}
+
 module.exports = {
+  filterRestrictedModels,
   parseVendorPrefixedModel,
   hasVendorPrefix,
   getEffectiveModel,

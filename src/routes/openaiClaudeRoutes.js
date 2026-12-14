@@ -17,7 +17,7 @@ const { getSafeMessage } = require('../utils/errorSanitizer')
 const sessionHelper = require('../utils/sessionHelper')
 const { updateRateLimitCounters } = require('../utils/rateLimitHelper')
 const pricingService = require('../services/pricingService')
-const { getEffectiveModel } = require('../utils/modelHelper')
+const { filterRestrictedModels, getEffectiveModel } = require('../utils/modelHelper')
 const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 
 // 🔧 辅助函数：检查 API Key 权限
@@ -71,7 +71,7 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
     }
 
     // Claude 模型列表 - 只返回 opus-4 和 sonnet-4
-    let models = [
+    const models = [
       {
         id: 'claude-opus-4-20250514',
         object: 'model',
@@ -86,15 +86,7 @@ router.get('/v1/models', authenticateApiKey, async (req, res) => {
       }
     ]
 
-    // 如果启用了模型限制，视为黑名单：过滤掉受限模型
-    if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
-      models = models.filter((model) => !apiKeyData.restrictedModels.includes(model.id))
-    }
-
-    res.json({
-      object: 'list',
-      data: models
-    })
+    res.json({ object: 'list', data: filterRestrictedModels(models, apiKeyData) })
   } catch (error) {
     logger.error('❌ Failed to get OpenAI-Claude models:', error)
     res.status(500).json({

@@ -9,6 +9,8 @@ const openaiAccountService = require('../services/account/openaiAccountService')
 const openaiResponsesAccountService = require('../services/account/openaiResponsesAccountService')
 const openaiResponsesRelayService = require('../services/relay/openaiResponsesRelayService')
 const apiKeyService = require('../services/apiKeyService')
+const modelService = require('../services/modelService')
+const { filterRestrictedModels } = require('../utils/modelHelper')
 const redis = require('../models/redis')
 const crypto = require('crypto')
 const ProxyHelper = require('../utils/proxyHelper')
@@ -33,9 +35,21 @@ function createProxyAgent(proxy) {
   return ProxyHelper.createProxyAgent(proxy)
 }
 
-// 检查 API Key 是否具备 OpenAI 权限
-function checkOpenAIPermissions(apiKeyData) {
-  return apiKeyService.hasPermission(apiKeyData?.permissions, 'openai')
+function ensureOpenAIPermission(req, res) {
+  if (apiKeyService.hasPermission(req.apiKey?.permissions, 'openai')) {
+    return true
+  }
+
+  const path = req.originalUrl?.split('?')[0] || req.path
+  logger.security(`🚫 API Key ${req.apiKey?.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${path}`)
+  res.status(403).json({
+    error: {
+      message: 'This API key does not have permission to access OpenAI',
+      type: 'permission_denied',
+      code: 'permission_denied'
+    }
+  })
+  return false
 }
 
 function normalizeHeaders(headers = {}) {
@@ -314,17 +328,8 @@ const handleResponses = async (req, res) => {
     // 从中间件获取 API Key 数据
     const apiKeyData = req.apiKey || {}
 
-    if (!checkOpenAIPermissions(apiKeyData)) {
-      logger.security(
-        `🚫 API Key ${apiKeyData.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`
-      )
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied'
-        }
-      })
+    if (!ensureOpenAIPermission(req, res)) {
+      return
     }
 
     // 判断是否为 Codex CLI 的请求（基于 User-Agent）
@@ -1886,17 +1891,8 @@ async function handleImages(req, res) {
   let accountId = null
   let sessionHash = null
   try {
-    if (!checkOpenAIPermissions(apiKeyData)) {
-      logger.security(
-        `🚫 API Key ${apiKeyData.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`
-      )
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied'
-        }
-      })
+    if (!ensureOpenAIPermission(req, res)) {
+      return
     }
 
     let parsed
@@ -1989,6 +1985,15 @@ router.post('/responses', authenticateApiKey, handleResponses)
 router.post('/v1/responses', authenticateApiKey, handleResponses)
 router.post('/responses/compact', authenticateApiKey, handleResponses)
 router.post('/v1/responses/compact', authenticateApiKey, handleResponses)
+
+router.get('/v1/models', authenticateApiKey, (req, res) => {
+  if (!ensureOpenAIPermission(req, res)) {
+    return
+  }
+
+  const models = modelService.getModelsByProvider('openai')
+  res.json({ object: 'list', data: filterRestrictedModels(models, req.apiKey) })
+})
 
 // 使用情况统计端点
 router.get('/usage', authenticateApiKey, async (req, res) => {
