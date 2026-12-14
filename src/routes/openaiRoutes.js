@@ -10,7 +10,7 @@ const openaiResponsesAccountService = require('../services/account/openaiRespons
 const openaiResponsesRelayService = require('../services/relay/openaiResponsesRelayService')
 const apiKeyService = require('../services/apiKeyService')
 const modelService = require('../services/modelService')
-const { filterRestrictedModels } = require('../utils/modelHelper')
+const { ASTRA_MODEL, isAstraModel, filterRestrictedModels } = require('../utils/modelHelper')
 const redis = require('../models/redis')
 const crypto = require('crypto')
 const ProxyHelper = require('../utils/proxyHelper')
@@ -47,6 +47,27 @@ function ensureOpenAIPermission(req, res) {
       message: 'This API key does not have permission to access OpenAI',
       type: 'permission_denied',
       code: 'permission_denied'
+    }
+  })
+  return false
+}
+
+function ensureModelsAllowed(apiKeyData, res, ...models) {
+  const { enableModelRestriction, restrictedModels } = apiKeyData
+  if (!enableModelRestriction || !Array.isArray(restrictedModels)) {
+    return true
+  }
+  const blocked = restrictedModels.find((model) =>
+    models.includes(isAstraModel(model) ? model.toLowerCase() : model)
+  )
+  if (!blocked) {
+    return true
+  }
+  res.status(403).json({
+    error: {
+      message: `Model ${blocked} is not allowed for this API key`,
+      type: 'permission_denied',
+      code: 'model_restricted'
     }
   })
   return false
@@ -116,7 +137,12 @@ function getCodexCompatibleModel(requestedModel = null) {
   const isCodexModel =
     typeof requestedModel === 'string' && requestedModel.toLowerCase().includes('codex')
 
-  if (requestedModel && requestedModel.startsWith('gpt-5-') && !isCodexModel) {
+  if (
+    requestedModel &&
+    requestedModel.startsWith('gpt-5-') &&
+    !isCodexModel &&
+    !isAstraModel(requestedModel)
+  ) {
     return 'gpt-5'
   }
 
@@ -338,6 +364,7 @@ const handleResponses = async (req, res) => {
     const codexCliPattern = /^(codex_vscode|codex_cli_rs|codex_exec)\/[\d.]+/i
     const isCodexCLI = codexCliPattern.test(userAgent)
 
+    const originalModel = req.body?.model
     const standardResponsesRoute = isStandardResponsesRoute(req)
     const compactRoute = isCompactResponsesRoute(req)
     const shouldUseToggleControlledFlow = standardResponsesRoute && !compactRoute
@@ -373,6 +400,17 @@ const handleResponses = async (req, res) => {
       } else {
         logger.info('✅ Codex CLI request detected, forwarding as-is')
       }
+    }
+
+    // 请求体规则也可能指定 Astra，调度器与两种上游账户必须使用同一模型。
+    const astraModels = [originalModel, req.body?.model]
+      .filter(isAstraModel)
+      .map((model) => model.toLowerCase())
+    if (astraModels.length) {
+      if (!ensureModelsAllowed(apiKeyData, res, ...astraModels, ASTRA_MODEL)) {
+        return
+      }
+      req.body.model = ASTRA_MODEL
     }
 
     if (await claudeRelayConfigService.isOpenAIReasoningEffortMappingEnabled()) {
@@ -1908,18 +1946,8 @@ async function handleImages(req, res) {
       })
     }
 
-    if (
-      apiKeyData.enableModelRestriction &&
-      Array.isArray(apiKeyData.restrictedModels) &&
-      apiKeyData.restrictedModels.includes(parsed.model)
-    ) {
-      return res.status(403).json({
-        error: {
-          message: `Model ${parsed.model} is not allowed for this API key`,
-          type: 'permission_denied',
-          code: 'model_restricted'
-        }
-      })
+    if (!ensureModelsAllowed(apiKeyData, res, parsed.model)) {
+      return
     }
 
     const { sessionId } = parsed

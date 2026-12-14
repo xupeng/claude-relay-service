@@ -1,4 +1,5 @@
 const logger = require('../utils/logger')
+const { ASTRA_MODEL } = require('../utils/modelHelper')
 
 /**
  * 模型服务
@@ -59,7 +60,7 @@ class ModelService {
           'gpt-5.6-sol',
           'gpt-5.6-terra',
           'gpt-5.6-luna',
-          'gpt-6.3-astra'
+          ASTRA_MODEL
         ]
       },
       gemini: {

@@ -186,6 +186,80 @@ describe('openai responses payload toggles', () => {
     openaiAccountService.decrypt.mockReturnValue('decrypted-token')
   })
 
+  test.each([
+    ['gpt-6.2-astra', { userAgent: 'codex_cli_rs/0.146.0' }],
+    ['gpt-6.2-astra-preview', { path: '/v1/responses/compact' }],
+    ['GPT-6.2-ASTRA', { apiKeyOverrides: { enableOpenAIResponsesCodexAdaptation: false } }],
+    ['gpt-5-astra', { fromUnifiedEndpoint: true }],
+    ['gpt-6.3-astra', {}]
+  ])('schedules and relays %s as Astra 6.3', async (model, options) => {
+    const req = createReq({ body: { model }, ...options })
+    await openaiRoutes.handleResponses(req, createRes())
+
+    expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
+      req.apiKey,
+      null,
+      'gpt-6.3-astra'
+    )
+    expect(openaiResponsesRelayService.handleRequest.mock.calls[0][0].body.model).toBe(
+      'gpt-6.3-astra'
+    )
+  })
+
+  test('maps the Astra model set by payload rules before sending to Codex', async () => {
+    unifiedOpenAIScheduler.selectAccountForApiKey.mockResolvedValue({
+      accountId: 'openai-1',
+      accountType: 'openai'
+    })
+    openaiAccountService.getAccount.mockResolvedValue({
+      id: 'openai-1',
+      accessToken: 'encrypted-token'
+    })
+    axios.post.mockResolvedValue({ status: 200, data: { model: 'gpt-6.3-astra' }, headers: {} })
+    const req = createReq({
+      body: { model: 'gpt-5.6-sol', stream: false },
+      apiKeyOverrides: {
+        enableOpenAIResponsesCodexAdaptation: false,
+        enableOpenAIResponsesPayloadRules: true,
+        openaiResponsesPayloadRules: [
+          { path: 'model', valueType: 'string', value: 'gpt-6.2-astra' }
+        ]
+      }
+    })
+    await openaiRoutes.handleResponses(req, createRes())
+    expect(axios.post.mock.calls[0][1].model).toBe('gpt-6.3-astra')
+  })
+
+  test.each([
+    ['gpt-6.2-astra', 'gpt-6.3-astra'],
+    ['gpt-6.3-astra', 'gpt-6.2-astra'],
+    ['gpt-6.1-astra', 'GPT-6.1-ASTRA']
+  ])('blocks restricted %s before scheduling even with a model rule', async (model, override) => {
+    const req = createReq({
+      body: { model: 'GPT-6.2-ASTRA' },
+      apiKeyOverrides: {
+        enableModelRestriction: true,
+        restrictedModels: [model],
+        enableOpenAIResponsesPayloadRules: true,
+        openaiResponsesPayloadRules: [{ path: 'model', valueType: 'string', value: override }]
+      }
+    })
+    const res = createRes()
+    await openaiRoutes.handleResponses(req, res)
+    expect(res.statusCode).toBe(403)
+    expect(res.payload.error.code).toBe('model_restricted')
+    expect(unifiedOpenAIScheduler.selectAccountForApiKey).not.toHaveBeenCalled()
+  })
+
+  test.each(['gpt-6.2-astral', 'gpt-5.6-sol', 'custom-astra'])(
+    'leaves %s unchanged',
+    async (model) => {
+      const req = createReq({ body: { model } })
+      await openaiRoutes.handleResponses(req, createRes())
+      expect(openaiResponsesRelayService.handleRequest.mock.calls[0][0].body.model).toBe(model)
+    }
+  )
+
   test('keeps standard responses payload unchanged for openai-responses when both toggles are off', async () => {
     const req = createReq({
       body: {

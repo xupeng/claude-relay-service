@@ -9,6 +9,12 @@
 // Gemini/Antigravity 采用“路径分流”，避免在 model 字段里混入 vendor 前缀造成混乱
 const SUPPORTED_VENDOR_PREFIXES = ['ccr']
 
+const ASTRA_MODEL = 'gpt-6.3-astra'
+
+function isAstraModel(model) {
+  return typeof model === 'string' && /^gpt-(?:\d+(?:\.\d+)*-)?astra(?:-|$)/i.test(model)
+}
+
 /**
  * Parse vendor-prefixed model string
  * @param {string} modelStr - Model string, potentially with vendor prefix (e.g., "ccr,gemini-2.5-pro")
@@ -266,6 +272,8 @@ function filterRestrictedModels(models, { enableModelRestriction, restrictedMode
 }
 
 module.exports = {
+  ASTRA_MODEL,
+  isAstraModel,
   filterRestrictedModels,
   parseVendorPrefixedModel,
   hasVendorPrefix,
