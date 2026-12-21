@@ -359,9 +359,8 @@ const handleResponses = async (req, res) => {
     }
 
     // 判断是否为 Codex CLI 的请求（基于 User-Agent）
-    // 支持: codex_vscode, codex_cli_rs, codex_exec (非交互式/脚本模式)
     const userAgent = req.headers['user-agent'] || ''
-    const codexCliPattern = /^(codex_vscode|codex_cli_rs|codex_exec)\/[\d.]+/i
+    const codexCliPattern = /^(codex_vscode|codex_cli_rs|codex_exec|codex[-_]tui)\/[\d.]+/i
     const isCodexCLI = codexCliPattern.test(userAgent)
 
     const originalModel = req.body?.model
@@ -421,14 +420,18 @@ const handleResponses = async (req, res) => {
     req._serviceTier = req.body?.service_tier || null
 
     // 从最终请求体中提取模型、会话 ID 和流式标志
-    // NOTE: For some clients, prompt_cache_key is the only stable per-session key.
-    const sessionId =
-      req.headers['session_id'] ||
-      req.headers['x-session-id'] ||
-      req.body?.session_id ||
-      req.body?.conversation_id ||
-      req.body?.prompt_cache_key ||
-      null
+    // 优先采用明确的会话头，最后回退到请求体。只将可安全转发的非空 ASCII 字符串用于绑定。
+    const sessionId = [
+      req.headers.session_id,
+      req.headers['session-id'],
+      req.headers['x-session-id'],
+      req.headers['thread-id'],
+      req.body?.session_id,
+      req.body?.conversation_id,
+      req.body?.prompt_cache_key
+    ].find(
+      (value) => typeof value === 'string' && /^[\x20-\x7e]+$/.test(value) && value === value.trim()
+    )
 
     sessionHash = sessionId ? crypto.createHash('sha256').update(sessionId).digest('hex') : null
 
@@ -452,7 +455,10 @@ const handleResponses = async (req, res) => {
     // 如果是 OpenAI-Responses 账户，使用专门的中继服务处理
     if (accountType === 'openai-responses') {
       logger.info(`🔀 Using OpenAI-Responses relay service for account: ${account.name}`)
-      return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData)
+      return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData, {
+        sessionId,
+        sessionHash
+      })
     }
 
     if (schedulerModel !== requestedModel) {
@@ -467,13 +473,17 @@ const handleResponses = async (req, res) => {
     // 基于白名单构造上游所需的请求头，确保键为小写且值受控
     const incoming = req.headers || {}
 
-    const allowedKeys = ['version', 'openai-beta', 'session_id']
+    const allowedKeys = ['version', 'openai-beta']
 
     const headers = {}
     for (const key of allowedKeys) {
       if (incoming[key] !== undefined) {
         headers[key] = incoming[key]
       }
+    }
+
+    if (sessionId) {
+      headers.session_id = sessionId
     }
 
     // 覆盖或新增必要头部
