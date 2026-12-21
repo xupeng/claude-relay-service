@@ -25,9 +25,7 @@ jest.mock('../src/middleware/auth', () => ({
   authenticateApiKey: jest.fn((_req, _res, next) => next())
 }))
 
-jest.mock('axios', () => ({
-  post: jest.fn()
-}))
+jest.mock('axios', () => Object.assign(jest.fn(), { post: jest.fn() }))
 
 jest.mock('../src/services/scheduler/unifiedOpenAIScheduler', () => ({
   selectAccountForApiKey: jest.fn(),
@@ -46,6 +44,7 @@ jest.mock('../src/services/account/openaiAccountService', () => ({
 }))
 
 jest.mock('../src/services/account/openaiResponsesAccountService', () => ({
+  updateAccount: jest.fn(),
   getAccount: jest.fn()
 }))
 
@@ -185,6 +184,100 @@ describe('openai responses payload toggles', () => {
     claudeRelayConfigService.isOpenAIReasoningEffortMappingEnabled.mockResolvedValue(true)
     openaiAccountService.decrypt.mockReturnValue('decrypted-token')
   })
+
+  test.each([
+    [{ session_id: 'legacy', 'session-id': 'new' }, {}, 'legacy'],
+    [{ 'session-id': 'new', 'thread-id': 'thread' }, { session_id: 'body' }, 'new'],
+    [{ 'x-session-id': 'x', 'thread-id': 'thread' }, {}, 'x'],
+    [{ 'thread-id': 'thread' }, { prompt_cache_key: 'cache' }, 'thread'],
+    [{ session_id: ' ' }, { session_id: 'body', conversation_id: 'conversation' }, 'body'],
+    [{}, { session_id: [], conversation_id: 'conversation' }, 'conversation'],
+    [{}, { session_id: 'bad\r\nheader', conversation_id: {}, prompt_cache_key: 'cache' }, 'cache'],
+    [{}, { session_id: 123, conversation_id: '中文', prompt_cache_key: ' ' }, undefined],
+    [{}, {}, undefined]
+  ])('binds Codex scheduling and upstream headers for %j and %j', async (headers, body, id) => {
+    unifiedOpenAIScheduler.selectAccountForApiKey.mockResolvedValue({
+      accountId: 'openai-1',
+      accountType: 'openai'
+    })
+    openaiAccountService.getAccount.mockResolvedValue({ id: 'openai-1', accessToken: 'encrypted' })
+    axios.post.mockResolvedValue({ status: 200, data: {}, headers: {} })
+    const req = createReq({ body: { model: 'gpt-5', stream: false, ...body } })
+    Object.assign(req.headers, headers)
+    await openaiRoutes.handleResponses(req, createRes())
+    expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
+      req.apiKey,
+      id ? createHash(id) : null,
+      'gpt-5'
+    )
+    expect(axios.post.mock.calls[0][2].headers.session_id).toBe(id)
+  })
+
+  test.each(['codex-tui/0.179.0', 'codex_tui/0.179.0'])(
+    'skips adaptation for %s but applies rules',
+    async (userAgent) => {
+      const req = createReq({
+        userAgent,
+        body: { model: 'gpt-5', temperature: 0.2 },
+        apiKeyOverrides: {
+          enableOpenAIResponsesPayloadRules: true,
+          openaiResponsesPayloadRules: [
+            { path: 'prompt_cache_key', valueType: 'string', value: 'rule' }
+          ]
+        }
+      })
+      await openaiRoutes.handleResponses(req, createRes())
+      expect(req.body).toMatchObject({ temperature: 0.2, prompt_cache_key: 'rule' })
+    }
+  )
+
+  test.each([false, true])(
+    'binds Responses relay and rate limit to scheduling (stream=%s)',
+    async (stream) => {
+      const { PassThrough } = require('stream')
+      const { EventEmitter } = require('events')
+      const relay = jest.requireActual('../src/services/relay/openaiResponsesRelayService')
+      openaiResponsesRelayService.handleRequest.mockImplementationOnce(
+        relay.handleRequest.bind(relay)
+      )
+      const req = Object.assign(
+        new EventEmitter(),
+        createReq({ body: { model: 'gpt-5', stream, prompt_cache_key: 'cache' } })
+      )
+      if (stream) {
+        req.headers['session-id'] = 'new'
+        req.headers['x-session-id'] = 'other'
+      }
+      const res = Object.assign(new EventEmitter(), createRes(), {
+        write: jest.fn(),
+        end: jest.fn()
+      })
+      const data = new PassThrough()
+      const error = { error: { type: 'rate_limit_error', resets_in_seconds: 10 } }
+      axios.mockResolvedValueOnce(stream ? { status: 200, data } : { status: 429, data: error })
+      await openaiRoutes.handleResponses(req, res)
+      if (stream) {
+        data.end(`data: ${JSON.stringify(error)}\n\n`)
+        await new Promise(setImmediate)
+      }
+      const id = stream ? 'new' : 'cache'
+      const { headers } = axios.mock.calls[0][0]
+      expect(headers.session_id).toBe(id)
+      expect(headers['session-id']).toBe(stream ? 'new' : undefined)
+      expect(headers['x-session-id']).toBeUndefined()
+      expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
+        req.apiKey,
+        createHash(id),
+        'gpt-5'
+      )
+      expect(unifiedOpenAIScheduler.markAccountRateLimited).toHaveBeenCalledWith(
+        'resp-1',
+        'openai-responses',
+        createHash(id),
+        10
+      )
+    }
+  )
 
   test.each([
     ['gpt-6.2-astra', { userAgent: 'codex_cli_rs/0.146.0' }],

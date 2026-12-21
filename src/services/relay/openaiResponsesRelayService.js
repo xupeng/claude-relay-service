@@ -6,7 +6,6 @@ const openaiResponsesAccountService = require('../account/openaiResponsesAccount
 const apiKeyService = require('../apiKeyService')
 const unifiedOpenAIScheduler = require('../scheduler/unifiedOpenAIScheduler')
 const config = require('../../../config/config')
-const crypto = require('crypto')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const {
@@ -65,14 +64,8 @@ class OpenAIResponsesRelayService {
   }
 
   // 处理请求转发
-  async handleRequest(req, res, account, apiKeyData) {
+  async handleRequest(req, res, account, apiKeyData, { sessionId, sessionHash }) {
     let abortController = null
-    // 获取会话哈希（如果有的话）
-    const sessionId = req.headers['session_id'] || req.body?.session_id
-    const sessionHash = sessionId
-      ? crypto.createHash('sha256').update(sessionId).digest('hex')
-      : null
-
     try {
       // 获取完整的账户信息（包含解密的 API Key）
       const fullAccount = await openaiResponsesAccountService.getAccount(account.id)
@@ -126,6 +119,16 @@ class OpenAIResponsesRelayService {
         ...filterForOpenAI(req.headers),
         Authorization: `Bearer ${fullAccount.apiKey}`,
         'Content-Type': 'application/json'
+      }
+
+      // 保留与选定会话一致的别名，避免下游网关过滤下划线头后丢失绑定。
+      for (const key of ['session_id', 'session-id', 'x-session-id', 'thread-id']) {
+        if (headers[key] !== sessionId) {
+          delete headers[key]
+        }
+      }
+      if (sessionId) {
+        headers.session_id = sessionId
       }
 
       // 处理 User-Agent
@@ -348,7 +351,8 @@ class OpenAIResponsesRelayService {
           apiKeyData,
           req.body?.model,
           handleClientDisconnect,
-          req
+          req,
+          sessionHash
         )
       }
 
@@ -480,7 +484,8 @@ class OpenAIResponsesRelayService {
     apiKeyData,
     requestedModel,
     handleClientDisconnect,
-    req
+    req,
+    sessionHash
   ) {
     // 设置 SSE 响应头
     res.setHeader('Content-Type', 'text/event-stream')
@@ -655,11 +660,6 @@ class OpenAIResponsesRelayService {
       // 如果在流式响应中检测到限流
       if (rateLimitDetected) {
         // 使用统一调度器处理限流（与非流式响应保持一致）
-        const sessionId = req.headers['session_id'] || req.body?.session_id
-        const sessionHash = sessionId
-          ? crypto.createHash('sha256').update(sessionId).digest('hex')
-          : null
-
         await unifiedOpenAIScheduler.markAccountRateLimited(
           account.id,
           'openai-responses',
